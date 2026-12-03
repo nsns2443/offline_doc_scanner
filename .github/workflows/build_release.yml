@@ -22,6 +22,29 @@ jobs:
           distribution: 'zulu'
           java-version: '21'
 
+      - name: Setup Permanent Signing Key
+        run: |
+          mkdir -p ~/.android
+          if [ ! -f "canscan.jks" ]; then
+            keytool -genkeypair -v -keystore /tmp/canscan.jks \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias androiddebugkey -storepass android -keypass android \
+              -dname "CN=CanScan, O=CanScan, C=BD"
+            ORIG_SHA=$(git rev-parse HEAD)
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git fetch origin main
+            git checkout -b save-signing-key origin/main
+            cp /tmp/canscan.jks canscan.jks
+            git add canscan.jks
+            git commit -m "Add permanent signing key for seamless updates"
+            git push origin HEAD:main
+            git checkout "$ORIG_SHA"
+            cp /tmp/canscan.jks ~/.android/debug.keystore
+          else
+            cp canscan.jks ~/.android/debug.keystore
+          fi
+
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
@@ -32,12 +55,10 @@ jobs:
         run: |
           flutter create . --platforms=android --org com.canscan --project-name offline_doc_scanner
 
-          # ১. অ্যাপের নাম CanScan সেট করা এবং পারমিশন যুক্ত করা
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           sed -i 's/android:label="[^"]*"/android:label="CanScan"/g' "$MANIFEST"
           sed -i '/<application/i \    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />' "$MANIFEST"
 
-          # ২. Google ML Kit Scanner-এর জন্য FlutterFragmentActivity ফিক্স করা
           MAIN_KT=$(find android/app/src/main -name "MainActivity.kt" | head -n 1)
           sed -i 's/io.flutter.embedding.android.FlutterActivity/io.flutter.embedding.android.FlutterFragmentActivity/g' "$MAIN_KT"
           sed -i 's/: FlutterActivity()/: FlutterFragmentActivity()/g' "$MAIN_KT"
@@ -46,99 +67,63 @@ jobs:
         run: |
           pip install pillow
           python3 - << 'EOF'
-          import os
+          import os, shutil
           from PIL import Image, ImageDraw
 
           def create_icon(size):
               img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
               draw = ImageDraw.Draw(img)
 
-              # টিল-গ্রিন গ্র্যাডিয়েন্ট ব্যাকগ্রাউন্ড
               for y in range(size):
-                  r = int(0 + (0 - 0) * (y / size))
+                  r = 0
                   g = int(168 - (168 - 115) * (y / size))
                   b = int(150 - (150 - 105) * (y / size))
                   draw.line([(0, y), (size, y)], fill=(r, g, b, 255))
 
-              # রাউন্ডেড কর্নার মাস্ক
               mask = Image.new("L", (size, size), 0)
               mdraw = ImageDraw.Draw(mask)
               radius = int(size * 0.22)
               mdraw.rounded_rectangle([(0, 0), (size, size)], radius=radius, fill=255)
               img.putalpha(mask)
 
-              # সাদা ডকুমেন্ট পেজ (মাঝখানে)
               px1, py1 = int(size * 0.24), int(size * 0.18)
               px2, py2 = int(size * 0.76), int(size * 0.82)
               fold = int(size * 0.14)
-              doc_poly = [
-                  (px1, py1),
-                  (px2 - fold, py1),
-                  (px2, py1 + fold),
-                  (px2, py2),
-                  (px1, py2),
-              ]
+              doc_poly = [(px1, py1), (px2 - fold, py1), (px2, py1 + fold), (px2, py2), (px1, py2)]
               draw.polygon(doc_poly, fill=(255, 255, 255, 245))
-              # ফোল্ড করা কোণা
-              draw.polygon(
-                  [(px2 - fold, py1), (px2, py1 + fold), (px2 - fold, py1 + fold)],
-                  fill=(195, 235, 230, 255),
-              )
+              draw.polygon([(px2 - fold, py1), (px2, py1 + fold), (px2 - fold, py1 + fold)], fill=(195, 235, 230, 255))
 
-              # ডকুমেন্টের ভেতরের লাইন
               lw = max(2, int(size * 0.035))
               for idx, frac in enumerate([0.36, 0.46, 0.64, 0.72]):
                   ly = int(size * frac)
                   end_x = int(size * (0.64 if idx != 3 else 0.52))
-                  draw.rounded_rectangle(
-                      [(int(size * 0.32), ly), (end_x, ly + lw)],
-                      radius=lw // 2,
-                      fill=(0, 137, 123, 210),
-                  )
+                  draw.rounded_rectangle([(int(size * 0.32), ly), (end_x, ly + lw)], radius=lw // 2, fill=(0, 137, 123, 210))
 
-              # ক্যামস্ক্যানারের মতো উজ্জ্বল স্ক্যান বিম লাইন
               beam_y = int(size * 0.55)
               beam_h = max(3, int(size * 0.045))
-              draw.rounded_rectangle(
-                  [(int(size * 0.14), beam_y), (int(size * 0.86), beam_y + beam_h)],
-                  radius=beam_h // 2,
-                  fill=(0, 245, 200, 255),
-              )
+              draw.rounded_rectangle([(int(size * 0.14), beam_y), (int(size * 0.86), beam_y + beam_h)], radius=beam_h // 2, fill=(0, 245, 200, 255))
 
-              # চার কোণার স্ক্যানার ব্র্যাকেট
               b_len = int(size * 0.10)
               b_w = max(2, int(size * 0.03))
               m = int(size * 0.12)
               col = (255, 255, 255, 255)
-              # Top-Left
               draw.rectangle([m, m, m + b_len, m + b_w], fill=col)
               draw.rectangle([m, m, m + b_w, m + b_len], fill=col)
-              # Top-Right
               draw.rectangle([size - m - b_len, m, size - m, m + b_w], fill=col)
               draw.rectangle([size - m - b_w, m, size - m, m + b_len], fill=col)
-              # Bottom-Left
               draw.rectangle([m, size - m - b_w, m + b_len, size - m], fill=col)
               draw.rectangle([m, size - m - b_len, m + b_w, size - m], fill=col)
-              # Bottom-Right
               draw.rectangle([size - m - b_len, size - m - b_w, size - m, size - m], fill=col)
               draw.rectangle([size - m - b_w, size - m - b_len, size - m, size - m], fill=col)
 
               return img
 
           res_dir = "android/app/src/main/res"
-          # পুরোনো অ্যাডাপ্টিভ আইকন মুছে ফেলা যাতে আমাদের আইকনই দেখায়
           anydpi = os.path.join(res_dir, "mipmap-anydpi-v26")
           if os.path.exists(anydpi):
-              import shutil
               shutil.rmtree(anydpi)
 
-          sizes = {
-              "mipmap-mdpi": 48,
-              "mipmap-hdpi": 72,
-              "mipmap-xhdpi": 96,
-              "mipmap-xxhdpi": 144,
-              "mipmap-xxxhdpi": 192,
-          }
+          sizes = {"mipmap-mdpi": 48, "mipmap-hdpi": 72, "mipmap-xhdpi": 96, "mipmap-xxhdpi": 144, "mipmap-xxxhdpi": 192}
           for folder, sz in sizes.items():
               out_dir = os.path.join(res_dir, folder)
               os.makedirs(out_dir, exist_ok=True)
@@ -152,7 +137,6 @@ jobs:
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             TAG_VER="${GITHUB_REF_NAME#v}"
-            echo "Building CanScan version: $TAG_VER (Build $GITHUB_RUN_NUMBER)"
             flutter build apk --release --build-name="$TAG_VER" --build-number="$GITHUB_RUN_NUMBER"
           else
             flutter build apk --release
