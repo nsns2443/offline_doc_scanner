@@ -1,10 +1,11 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'package:camera/camera.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:google_mlkit_document_scanner/google_mlkit_document_scanner.dart';
 import 'package:image/image.dart' as img;
 import 'package:image_picker/image_picker.dart';
 import 'package:open_filex/open_filex.dart';
@@ -27,7 +28,7 @@ void main() {
 }
 
 // ============================================================================
-// 1. Main App & Theme
+// 1. Main App & Clean Theme
 // ============================================================================
 class CanScanApp extends StatelessWidget {
   const CanScanApp({super.key});
@@ -56,10 +57,240 @@ class CanScanApp extends StatelessWidget {
 }
 
 // ============================================================================
-// 2. Fast Offline Image Processing Engine (Isolate)
+// 2. Document Project Models & Persistent Storage (Re-open & Add Pages Anytime)
 // ============================================================================
 enum DocFilter { original, magicColor, blackAndWhite, grayscale }
 
+enum CompressionLevel { original, medium, small }
+
+class DocPageItem {
+  String rawFile;
+  String procFile;
+  DocFilter filter;
+  int rotation;
+
+  DocPageItem({
+    required this.rawFile,
+    required this.procFile,
+    this.filter = DocFilter.magicColor,
+    this.rotation = 0,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'rawFile': rawFile,
+        'procFile': procFile,
+        'filter': filter.name,
+        'rotation': rotation,
+      };
+
+  factory DocPageItem.fromJson(Map<String, dynamic> json) => DocPageItem(
+        rawFile: json['rawFile'] as String,
+        procFile: json['procFile'] as String,
+        filter: DocFilter.values.firstWhere(
+          (e) => e.name == json['filter'],
+          orElse: () => DocFilter.magicColor,
+        ),
+        rotation: (json['rotation'] as num?)?.toInt() ?? 0,
+      );
+}
+
+class DocProject {
+  final String id;
+  String title;
+  int updatedAt;
+  List<DocPageItem> pages;
+
+  DocProject({
+    required this.id,
+    required this.title,
+    required this.updatedAt,
+    required this.pages,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'title': title,
+        'updatedAt': updatedAt,
+        'pages': pages.map((e) => e.toJson()).toList(),
+      };
+
+  factory DocProject.fromJson(Map<String, dynamic> json) => DocProject(
+        id: json['id'] as String,
+        title: json['title'] as String,
+        updatedAt: (json['updatedAt'] as num).toInt(),
+        pages: (json['pages'] as List)
+            .map((e) => DocPageItem.fromJson(e as Map<String, dynamic>))
+            .toList(),
+      );
+}
+
+class ProjectStorageService {
+  static Future<Directory> _rootDir() async {
+    final appDir = await getApplicationDocumentsDirectory();
+    final dir = Directory('${appDir.path}/canscan_projects');
+    if (!await dir.exists()) await dir.create(recursive: true);
+    return dir;
+  }
+
+  static Future<Directory> projectDir(String id) async {
+    final root = await _rootDir();
+    final dir = Directory('${root.path}/$id');
+    if (!await dir.exists()) await dir.create(recursive: true);
+    return dir;
+  }
+
+  static Future<List<DocProject>> loadAllProjects() async {
+    final root = await _rootDir();
+    final projects = <DocProject>[];
+    for (final entity in root.listSync()) {
+      if (entity is Directory) {
+        final metaFile = File('${entity.path}/meta.json');
+        if (await metaFile.exists()) {
+          try {
+            final data = jsonDecode(await metaFile.readAsString());
+            final proj = DocProject.fromJson(data as Map<String, dynamic>);
+            if (proj.pages.isNotEmpty) projects.add(proj);
+          } catch (_) {}
+        }
+      }
+    }
+    projects.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    return projects;
+  }
+
+  static Future<void> saveMeta(DocProject project) async {
+    project.updatedAt = DateTime.now().millisecondsSinceEpoch;
+    final dir = await projectDir(project.id);
+    final metaFile = File('${dir.path}/meta.json');
+    await metaFile.writeAsString(jsonEncode(project.toJson()));
+  }
+
+  static Future<DocProject> createNewProject(List<Uint8List> rawPages) async {
+    final now = DateTime.now();
+    final id = 'doc_${now.millisecondsSinceEpoch}';
+    final title =
+        'CanScan ${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')} ${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
+
+    final dir = await projectDir(id);
+    final items = <DocPageItem>[];
+
+    for (int i = 0; i < rawPages.length; i++) {
+      final stamp = '${now.millisecondsSinceEpoch}_$i';
+      final rawName = 'raw_$stamp.jpg';
+      final procName = 'proc_$stamp.jpg';
+      await File('${dir.path}/$rawName').writeAsBytes(rawPages[i]);
+      final processed = await ImageProcessorService.processFilter(
+        FilterParams(bytes: rawPages[i], filter: DocFilter.magicColor),
+      );
+      await File('${dir.path}/$procName').writeAsBytes(processed);
+      items.add(DocPageItem(
+        rawFile: rawName,
+        procFile: procName,
+        filter: DocFilter.magicColor,
+      ));
+    }
+
+    final project = DocProject(
+      id: id,
+      title: title,
+      updatedAt: now.millisecondsSinceEpoch,
+      pages: items,
+    );
+    await saveMeta(project);
+    return project;
+  }
+
+  static Future<void> appendPagesToProject(
+    DocProject project,
+    List<Uint8List> newRawPages,
+    DocFilter defaultFilter,
+  ) async {
+    final dir = await projectDir(project.id);
+    final now = DateTime.now().millisecondsSinceEpoch;
+
+    for (int i = 0; i < newRawPages.length; i++) {
+      final stamp = '${now}_$i';
+      final rawName = 'raw_$stamp.jpg';
+      final procName = 'proc_$stamp.jpg';
+      await File('${dir.path}/$rawName').writeAsBytes(newRawPages[i]);
+      final processed = await ImageProcessorService.processFilter(
+        FilterParams(bytes: newRawPages[i], filter: defaultFilter),
+      );
+      await File('${dir.path}/$procName').writeAsBytes(processed);
+      project.pages.add(DocPageItem(
+        rawFile: rawName,
+        procFile: procName,
+        filter: defaultFilter,
+      ));
+    }
+    await saveMeta(project);
+  }
+
+  static Future<File> getPageFile(String projectId, String fileName) async {
+    final dir = await projectDir(projectId);
+    return File('${dir.path}/$fileName');
+  }
+
+  static Future<void> deleteProject(String id) async {
+    final dir = await projectDir(id);
+    if (await dir.exists()) await dir.delete(recursive: true);
+  }
+
+  static Future<File> exportProjectPdf(
+    DocProject project, {
+    CompressionLevel compression = CompressionLevel.medium,
+  }) async {
+    final dir = await projectDir(project.id);
+    final pageBytes = <Uint8List>[];
+    for (final page in project.pages) {
+      final f = File('${dir.path}/${page.procFile}');
+      if (await f.exists()) {
+        pageBytes.add(await f.readAsBytes());
+      }
+    }
+
+    final pdf = pw.Document();
+    final quality = compression == CompressionLevel.original
+        ? 92
+        : compression == CompressionLevel.medium
+            ? 72
+            : 45;
+
+    for (final rawBytes in pageBytes) {
+      Uint8List finalBytes = rawBytes;
+      if (compression != CompressionLevel.original) {
+        final decoded = img.decodeImage(rawBytes);
+        if (decoded != null) {
+          final resized =
+              compression == CompressionLevel.small && decoded.width > 950
+                  ? img.copyResize(decoded, width: 950)
+                  : decoded;
+          finalBytes =
+              Uint8List.fromList(img.encodeJpg(resized, quality: quality));
+        }
+      }
+      final image = pw.MemoryImage(finalBytes);
+      pdf.addPage(
+        pw.Page(
+          pageFormat: PdfPageFormat.a4,
+          margin: const pw.EdgeInsets.all(6),
+          build: (_) => pw.Center(child: pw.Image(image, fit: pw.BoxFit.contain)),
+        ),
+      );
+    }
+
+    final exportDir = await getTemporaryDirectory();
+    final safeName = project.title.replaceAll(RegExp(r'[^\w\s-]'), '').trim();
+    final fileName = safeName.isEmpty ? project.id : safeName;
+    final outFile = File('${exportDir.path}/$fileName.pdf');
+    await outFile.writeAsBytes(await pdf.save());
+    return outFile;
+  }
+}
+
+// ============================================================================
+// 3. Ultra-Fast Offline Image Processing Engine (Isolate + LUT)
+// ============================================================================
 class FilterParams {
   final Uint8List bytes;
   final DocFilter filter;
@@ -74,34 +305,32 @@ class FilterParams {
 
 class CropParams {
   final Uint8List bytes;
-  final List<double> corners; // [tlX, tlY, trX, trY, brX, brY, blX, blY]
+  final List<double> corners;
 
   CropParams({required this.bytes, required this.corners});
 }
 
 class ImageProcessorService {
-  /// Resize oversized camera photos to crisp document resolution (~1600px)
-  /// so every filter and crop runs 5-10x faster without losing readability.
-  static Future<Uint8List> optimizeRawImage(Uint8List rawBytes) async {
-    return compute(_optimizeIsolate, rawBytes);
+  /// Fix EXIF rotation + cap at crisp 1400px for super-fast processing
+  static Future<Uint8List> prepareCapture(Uint8List rawBytes) async {
+    return compute(_prepareIsolate, rawBytes);
   }
 
-  static Uint8List _optimizeIsolate(Uint8List rawBytes) {
-    final decoded = img.decodeImage(rawBytes);
+  static Uint8List _prepareIsolate(Uint8List rawBytes) {
+    img.Image? decoded = img.decodeImage(rawBytes);
     if (decoded == null) return rawBytes;
 
-    const maxDim = 1600;
-    if (decoded.width <= maxDim && decoded.height <= maxDim) {
-      return rawBytes;
+    decoded = img.bakeOrientation(decoded);
+    const maxDim = 1400;
+    if (decoded.width > maxDim || decoded.height > maxDim) {
+      decoded = decoded.width >= decoded.height
+          ? img.copyResize(decoded, width: maxDim)
+          : img.copyResize(decoded, height: maxDim);
     }
-
-    final resized = decoded.width >= decoded.height
-        ? img.copyResize(decoded, width: maxDim)
-        : img.copyResize(decoded, height: maxDim);
-    return Uint8List.fromList(img.encodeJpg(resized, quality: 92));
+    return Uint8List.fromList(img.encodeJpg(decoded, quality: 90));
   }
 
-  /// Auto-detect 4 document corners offline (fast edge & contrast analysis)
+  /// Fast offline 4-corner magnetic edge detection (~35ms)
   static Future<List<double>> detectDocumentCorners(Uint8List bytes) async {
     return compute(_detectCornersIsolate, bytes);
   }
@@ -111,14 +340,13 @@ class ImageProcessorService {
     final decoded = img.decodeImage(bytes);
     if (decoded == null) return fallback;
 
-    // Work on a tiny 240px thumbnail for ~40ms detection speed
     final small = decoded.width >= decoded.height
-        ? img.copyResize(decoded, width: 240)
-        : img.copyResize(decoded, height: 240);
+        ? img.copyResize(decoded, width: 200)
+        : img.copyResize(decoded, height: 200);
     final w = small.width;
     final h = small.height;
 
-    final gray = List<double>.filled(w * h, 0);
+    final gray = Float32List(w * h);
     for (int y = 0; y < h; y++) {
       for (int x = 0; x < w; x++) {
         final p = small.getPixel(x, y);
@@ -126,12 +354,9 @@ class ImageProcessorService {
       }
     }
 
-    // Compute gradient magnitude
-    final edgePts = <math.Point<int>>[];
+    final grad = Float32List(w * h);
     double sumGrad = 0;
     int count = 0;
-    final grad = List<double>.filled(w * h, 0);
-
     for (int y = 2; y < h - 2; y++) {
       for (int x = 2; x < w - 2; x++) {
         final gx = (gray[y * w + (x + 1)] - gray[y * w + (x - 1)]).abs();
@@ -143,7 +368,8 @@ class ImageProcessorService {
       }
     }
 
-    final threshold = math.max(28.0, (sumGrad / math.max(1, count)) * 2.2);
+    final threshold = math.max(26.0, (sumGrad / math.max(1, count)) * 2.1);
+    final edgePts = <math.Point<int>>[];
     for (int y = 4; y < h - 4; y++) {
       for (int x = 4; x < w - 4; x++) {
         if (grad[y * w + x] > threshold) {
@@ -152,9 +378,8 @@ class ImageProcessorService {
       }
     }
 
-    if (edgePts.length < 40) return fallback;
+    if (edgePts.length < 35) return fallback;
 
-    // Find extreme corners (TL, TR, BR, BL) using 2% trimmed extremes to ignore noise
     math.Point<int> bestTL = edgePts.first;
     math.Point<int> bestTR = edgePts.first;
     math.Point<int> bestBR = edgePts.first;
@@ -195,12 +420,9 @@ class ImageProcessorService {
     final blX = (bestBL.x / w).clamp(0.01, 0.45);
     final blY = (bestBL.y / h).clamp(0.55, 0.99);
 
-    // Sanity check area
     final widthFrac = ((trX - tlX) + (brX - blX)) / 2;
     final heightFrac = ((blY - tlY) + (brY - trY)) / 2;
-    if (widthFrac < 0.30 || heightFrac < 0.30) {
-      return fallback;
-    }
+    if (widthFrac < 0.28 || heightFrac < 0.28) return fallback;
 
     return [tlX, tlY, trX, trY, brX, brY, blX, blY];
   }
@@ -231,11 +453,11 @@ class ImageProcessorService {
     final outW = math
         .max(dist(tlX, tlY, trX, trY), dist(blX, blY, brX, brY))
         .round()
-        .clamp(200, 1600);
+        .clamp(200, 1400);
     final outH = math
         .max(dist(tlX, tlY, blX, blY), dist(trX, trY, brX, brY))
         .round()
-        .clamp(200, 2200);
+        .clamp(200, 1900);
 
     final dst = img.Image(width: outW, height: outH);
     final rectified = img.copyRectify(
@@ -269,83 +491,84 @@ class ImageProcessorService {
         break;
 
       case DocFilter.magicColor:
-        // CamScanner-style clean document Magic Color:
-        // Auto-levels paper background to crisp white + vivid text & graphics
-        final hist = List<int>.filled(256, 0);
+        // Fast histogram-based auto-levels LUT + crisp paper whitening
+        final hist = Int32List(256);
         int samples = 0;
-        for (int y = 0; y < image.height; y += 3) {
-          for (int x = 0; x < image.width; x += 3) {
+        for (int y = 0; y < image.height; y += 4) {
+          for (int x = 0; x < image.width; x += 4) {
             final px = image.getPixel(x, y);
-            final lum = (0.299 * px.r + 0.587 * px.g + 0.114 * px.b)
-                .round()
-                .clamp(0, 255);
+            final lum = ((px.r * 77 + px.g * 150 + px.b * 29) >> 8).clamp(0, 255);
             hist[lum]++;
             samples++;
           }
         }
 
-        int lowCut = (samples * 0.04).round();
-        int highCut = (samples * 0.84).round();
+        final lowCut = (samples * 0.04).round();
+        final highCut = (samples * 0.82).round();
         int acc = 0;
-        int blackPt = 20;
-        int whitePt = 225;
+        int blackPt = 18;
+        int whitePt = 220;
         for (int i = 0; i < 256; i++) {
           acc += hist[i];
           if (acc <= lowCut) blackPt = i;
           if (acc <= highCut) whitePt = i;
         }
-        blackPt = blackPt.clamp(8, 75);
-        whitePt = whitePt.clamp(155, 240);
+        blackPt = blackPt.clamp(8, 70);
+        whitePt = whitePt.clamp(150, 235);
         if (whitePt - blackPt < 40) {
-          blackPt = 20;
-          whitePt = 225;
+          blackPt = 18;
+          whitePt = 220;
         }
+
+        // Precompute 256-entry lookup table for ultra-fast pixel mapping
+        final lut = Uint8List(256);
         final scale = 255.0 / (whitePt - blackPt);
+        for (int i = 0; i < 256; i++) {
+          lut[i] = ((i - blackPt) * scale).clamp(0.0, 255.0).round();
+        }
 
         for (final px in image) {
-          double r = ((px.r - blackPt) * scale).clamp(0.0, 255.0);
-          double g = ((px.g - blackPt) * scale).clamp(0.0, 255.0);
-          double b = ((px.b - blackPt) * scale).clamp(0.0, 255.0);
+          int r = lut[px.r.toInt().clamp(0, 255)];
+          int g = lut[px.g.toInt().clamp(0, 255)];
+          int b = lut[px.b.toInt().clamp(0, 255)];
 
-          final lum = 0.299 * r + 0.587 * g + 0.114 * b;
-          final maxC = math.max(r, math.max(g, b));
-          final minC = math.min(r, math.min(g, b));
+          final lum = (r * 77 + g * 150 + b * 29) >> 8;
+          final maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+          final minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
 
-          // Whiten bright low-saturation paper background cleanly
-          if (lum > 205 && (maxC - minC) < 42) {
-            r = 255;
-            g = 255;
-            b = 255;
+          if (lum > 198 && (maxC - minC) < 46) {
+            px.r = 255;
+            px.g = 255;
+            px.b = 255;
           } else {
-            // Boost color vibrancy & crispness for text/illustrations
-            r = (lum + (r - lum) * 1.28).clamp(0.0, 255.0);
-            g = (lum + (g - lum) * 1.28).clamp(0.0, 255.0);
-            b = (lum + (b - lum) * 1.28).clamp(0.0, 255.0);
+            px.r = (lum + (((r - lum) * 320) >> 8)).clamp(0, 255);
+            px.g = (lum + (((g - lum) * 320) >> 8)).clamp(0, 255);
+            px.b = (lum + (((b - lum) * 320) >> 8)).clamp(0, 255);
           }
-
-          px.r = r.round();
-          px.g = g.round();
-          px.b = b.round();
         }
         break;
 
       case DocFilter.grayscale:
+        final lut = Uint8List(256);
+        for (int i = 0; i < 256; i++) {
+          lut[i] = ((i - 22) * 1.25).clamp(0.0, 255.0).round();
+        }
         for (final px in image) {
-          final lum = (0.299 * px.r + 0.587 * px.g + 0.114 * px.b);
-          final stretched = ((lum - 25) * 1.25).clamp(0.0, 255.0).round();
-          px.r = stretched;
-          px.g = stretched;
-          px.b = stretched;
+          final lum = ((px.r * 77 + px.g * 150 + px.b * 29) >> 8).clamp(0, 255);
+          final v = lut[lum];
+          px.r = v;
+          px.g = v;
+          px.b = v;
         }
         break;
 
       case DocFilter.blackAndWhite:
         for (final px in image) {
-          final lum = 0.299 * px.r + 0.587 * px.g + 0.114 * px.b;
-          final val = lum > 142 ? 255 : 0;
-          px.r = val;
-          px.g = val;
-          px.b = val;
+          final lum = (px.r * 77 + px.g * 150 + px.b * 29) >> 8;
+          final v = lum > 142 ? 255 : 0;
+          px.r = v;
+          px.g = v;
+          px.b = v;
         }
         break;
     }
@@ -355,96 +578,9 @@ class ImageProcessorService {
 }
 
 // ============================================================================
-// 3. Offline PDF & JPEG Export Service
+// 4. Clean In-App Updater (Shows ONLY Version Name — Zero GitHub Details)
 // ============================================================================
-enum CompressionLevel { original, medium, small }
-
-class PdfService {
-  static int _getQuality(CompressionLevel level) {
-    switch (level) {
-      case CompressionLevel.original:
-        return 92;
-      case CompressionLevel.medium:
-        return 70;
-      case CompressionLevel.small:
-        return 42;
-    }
-  }
-
-  static Future<Directory> getScansDirectory() async {
-    final dir = await getApplicationDocumentsDirectory();
-    final scansDir = Directory('${dir.path}/canscan_docs');
-    if (!await scansDir.exists()) {
-      await scansDir.create(recursive: true);
-    }
-    return scansDir;
-  }
-
-  static Future<File> generatePdf({
-    required List<Uint8List> pageImages,
-    required String fileName,
-    CompressionLevel compression = CompressionLevel.medium,
-  }) async {
-    final pdf = pw.Document();
-    final quality = _getQuality(compression);
-
-    for (final rawBytes in pageImages) {
-      Uint8List finalBytes = rawBytes;
-      if (compression != CompressionLevel.original) {
-        final decoded = img.decodeImage(rawBytes);
-        if (decoded != null) {
-          final resized =
-              compression == CompressionLevel.small && decoded.width > 1000
-                  ? img.copyResize(decoded, width: 1000)
-                  : decoded;
-          finalBytes =
-              Uint8List.fromList(img.encodeJpg(resized, quality: quality));
-        }
-      }
-
-      final image = pw.MemoryImage(finalBytes);
-      pdf.addPage(
-        pw.Page(
-          pageFormat: PdfPageFormat.a4,
-          margin: const pw.EdgeInsets.all(6),
-          build: (pw.Context context) {
-            return pw.Center(
-              child: pw.Image(image, fit: pw.BoxFit.contain),
-            );
-          },
-        ),
-      );
-    }
-
-    final docsDir = await getScansDirectory();
-    final safeName = fileName.replaceAll(RegExp(r'[^\w\s-]'), '').trim();
-    final finalName = safeName.isEmpty
-        ? 'CanScan_${DateTime.now().millisecondsSinceEpoch}'
-        : safeName;
-    final file = File('${docsDir.path}/$finalName.pdf');
-    await file.writeAsBytes(await pdf.save());
-    return file;
-  }
-
-  static Future<File> saveAsJpeg({
-    required Uint8List imageBytes,
-    required String fileName,
-  }) async {
-    final docsDir = await getScansDirectory();
-    final safeName = fileName.replaceAll(RegExp(r'[^\w\s-]'), '').trim();
-    final finalName = safeName.isEmpty
-        ? 'CanScan_${DateTime.now().millisecondsSinceEpoch}'
-        : safeName;
-    final file = File('${docsDir.path}/$finalName.jpg');
-    await file.writeAsBytes(imageBytes);
-    return file;
-  }
-}
-
-// ============================================================================
-// 4. GitHub Releases In-App Auto-Updater
-// ============================================================================
-class GithubUpdaterService {
+class AppUpdaterService {
   static Future<void> checkForUpdate(
     BuildContext context, {
     bool showNoUpdateMsg = false,
@@ -463,10 +599,6 @@ class GithubUpdaterService {
           .split('+')
           .first
           .trim();
-      final releaseNotes =
-          (data['body'] as String?)?.trim().isNotEmpty == true
-              ? data['body'] as String
-              : 'New improvements and bug fixes are available.';
 
       final assets = data['assets'] as List;
       final apkAsset = assets.firstWhere(
@@ -479,23 +611,22 @@ class GithubUpdaterService {
         showDialog(
           context: context,
           barrierDismissible: false,
-          builder: (ctx) => _UpdateDownloadDialog(
-            latestTag: latestTag,
+          builder: (ctx) => _CleanUpdateDialog(
+            latestVersion: latestTag,
             currentVersion: currentVersion,
-            notes: releaseNotes,
             apkUrl: apkAsset['browser_download_url'],
           ),
         );
       } else if (showNoUpdateMsg && context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('CanScan is up to date (v$currentVersion)')),
+          SnackBar(content: Text('$kAppName is up to date (v$currentVersion)')),
         );
       }
     } catch (_) {
       if (showNoUpdateMsg && context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Internet connection required to check for updates.'),
+            content: Text('Please connect to the internet to check for updates.'),
           ),
         );
       }
@@ -516,24 +647,22 @@ class GithubUpdaterService {
   }
 }
 
-class _UpdateDownloadDialog extends StatefulWidget {
-  final String latestTag;
+class _CleanUpdateDialog extends StatefulWidget {
+  final String latestVersion;
   final String currentVersion;
-  final String notes;
   final String apkUrl;
 
-  const _UpdateDownloadDialog({
-    required this.latestTag,
+  const _CleanUpdateDialog({
+    required this.latestVersion,
     required this.currentVersion,
-    required this.notes,
     required this.apkUrl,
   });
 
   @override
-  State<_UpdateDownloadDialog> createState() => _UpdateDownloadDialogState();
+  State<_CleanUpdateDialog> createState() => _CleanUpdateDialogState();
 }
 
-class _UpdateDownloadDialogState extends State<_UpdateDownloadDialog> {
+class _CleanUpdateDialogState extends State<_CleanUpdateDialog> {
   bool _downloading = false;
   double _progress = 0;
 
@@ -541,7 +670,7 @@ class _UpdateDownloadDialogState extends State<_UpdateDownloadDialog> {
     setState(() => _downloading = true);
     try {
       final tempDir = await getTemporaryDirectory();
-      final savePath = '${tempDir.path}/CanScan_v${widget.latestTag}.apk';
+      final savePath = '${tempDir.path}/CanScan_v${widget.latestVersion}.apk';
       await Dio().download(
         widget.apkUrl,
         savePath,
@@ -553,11 +682,11 @@ class _UpdateDownloadDialogState extends State<_UpdateDownloadDialog> {
       );
       if (mounted) Navigator.pop(context);
       await OpenFilex.open(savePath);
-    } catch (e) {
+    } catch (_) {
       if (mounted) {
         setState(() => _downloading = false);
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Download failed: $e')),
+          const SnackBar(content: Text('Update download failed. Please try again.')),
         );
       }
     }
@@ -566,22 +695,35 @@ class _UpdateDownloadDialogState extends State<_UpdateDownloadDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: Text('Update Available (v${widget.latestTag})'),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+      title: const Row(
+        children: [
+          Icon(Icons.system_update, color: Color(0xFF00897B)),
+          SizedBox(width: 10),
+          Text('Update Available'),
+        ],
+      ),
       content: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'Current version: v${widget.currentVersion}',
+            '$kAppName v${widget.latestVersion} is ready to install.',
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w500),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'Installed version: v${widget.currentVersion}',
             style: Theme.of(context).textTheme.bodySmall,
           ),
-          const SizedBox(height: 8),
-          Text(widget.notes),
           if (_downloading) ...[
-            const SizedBox(height: 16),
-            LinearProgressIndicator(value: _progress),
+            const SizedBox(height: 18),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: LinearProgressIndicator(value: _progress, minHeight: 8),
+            ),
             const SizedBox(height: 8),
-            Text('Downloading: ${(_progress * 100).toStringAsFixed(0)}%'),
+            Text('Downloading... ${(_progress * 100).toStringAsFixed(0)}%'),
           ],
         ],
       ),
@@ -601,85 +743,355 @@ class _UpdateDownloadDialogState extends State<_UpdateDownloadDialog> {
 }
 
 // ============================================================================
-// 5. Smart Capture Helper (Auto Edge Detection + Multi-Page Support)
+// 5. Dedicated Built-in CanScan Camera (Instant Direct-to-Crop + Batch Mode)
 // ============================================================================
-class CaptureHelper {
-  static Future<List<Uint8List>> scanWithCamera(BuildContext context) async {
-    final options = DocumentScannerOptions(
-      documentFormat: DocumentFormat.jpeg,
-      mode: ScannerMode.full,
-      pageLimit: 50,
-      isGalleryImport: true,
-    );
-    final scanner = DocumentScanner(options: options);
+class DedicatedCameraScreen extends StatefulWidget {
+  const DedicatedCameraScreen({super.key});
+
+  @override
+  State<DedicatedCameraScreen> createState() => _DedicatedCameraScreenState();
+}
+
+class _DedicatedCameraScreenState extends State<DedicatedCameraScreen>
+    with WidgetsBindingObserver {
+  CameraController? _controller;
+  bool _initialized = false;
+  bool _capturing = false;
+  bool _showGrid = true;
+  bool _batchMode = false;
+  FlashMode _flashMode = FlashMode.off;
+
+  final List<Uint8List> _batchPages = [];
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _initCamera();
+  }
+
+  Future<void> _initCamera() async {
     try {
-      final result = await scanner.scanDocument();
-      if (result.images.isNotEmpty) {
-        final pages = <Uint8List>[];
-        for (final path in result.images) {
-          final raw = await File(path).readAsBytes();
-          pages.add(await ImageProcessorService.optimizeRawImage(raw));
-        }
-        return pages;
+      final cameras = await availableCameras();
+      if (cameras.isEmpty) {
+        if (mounted) Navigator.pop(context);
+        return;
       }
-      return [];
+      final backCam = cameras.firstWhere(
+        (c) => c.lensDirection == CameraLensDirection.back,
+        orElse: () => cameras.first,
+      );
+
+      final ctrl = CameraController(
+        backCam,
+        ResolutionPreset.veryHigh,
+        enableAudio: false,
+        imageFormatGroup: ImageFormatGroup.jpeg,
+      );
+      await ctrl.initialize();
+      await ctrl.setFlashMode(_flashMode);
+
+      if (mounted) {
+        setState(() {
+          _controller = ctrl;
+          _initialized = true;
+        });
+      } else {
+        ctrl.dispose();
+      }
     } catch (_) {
-      // Fallback to native camera + auto 4-corner magnetic cropper
-      if (!context.mounted) return [];
-      final picker = ImagePicker();
-      final photo = await picker.pickImage(
-        source: ImageSource.camera,
-        imageQuality: 92,
-      );
-      if (photo == null || !context.mounted) return [];
-      final optimized = await ImageProcessorService.optimizeRawImage(
-        await photo.readAsBytes(),
-      );
-      if (!context.mounted) return [];
-      final cropped = await Navigator.push<Uint8List>(
-        context,
-        MaterialPageRoute(
-          builder: (_) => PerspectiveCropScreen(imageBytes: optimized),
-        ),
-      );
-      return cropped != null ? [cropped] : [];
-    } finally {
-      scanner.close();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Camera permission is required to scan.')),
+        );
+        Navigator.pop(context);
+      }
     }
   }
 
-  static Future<List<Uint8List>> importFromGallery(BuildContext context) async {
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _controller?.dispose();
+    super.dispose();
+  }
+
+  Future<void> _toggleFlash() async {
+    if (_controller == null) return;
+    final next = _flashMode == FlashMode.off
+        ? FlashMode.auto
+        : _flashMode == FlashMode.auto
+            ? FlashMode.torch
+            : FlashMode.off;
+    await _controller!.setFlashMode(next);
+    setState(() => _flashMode = next);
+  }
+
+  Future<void> _capturePhoto() async {
+    if (_controller == null || !_controller!.value.isInitialized || _capturing) {
+      return;
+    }
+    setState(() => _capturing = true);
+    try {
+      final shot = await _controller!.takePicture();
+      final prepared = await ImageProcessorService.prepareCapture(
+        await shot.readAsBytes(),
+      );
+
+      if (!mounted) return;
+
+      if (_batchMode) {
+        // Batch mode: instant auto-crop silently or keep raw and continue snapping
+        final corners = await ImageProcessorService.detectDocumentCorners(prepared);
+        final autoCropped = await ImageProcessorService.applyPerspectiveCrop(
+          CropParams(bytes: prepared, corners: corners),
+        );
+        if (mounted) {
+          setState(() {
+            _batchPages.add(autoCropped);
+            _capturing = false;
+          });
+        }
+      } else {
+        // Single mode: go DIRECTLY to 4-corner magnetic crop (no OK click!)
+        setState(() => _capturing = false);
+        final cropped = await Navigator.push<Uint8List>(
+          context,
+          MaterialPageRoute(
+            builder: (_) => PerspectiveCropScreen(imageBytes: prepared),
+          ),
+        );
+        if (cropped != null && mounted) {
+          Navigator.pop(context, [cropped]);
+        }
+      }
+    } catch (_) {
+      if (mounted) setState(() => _capturing = false);
+    }
+  }
+
+  Future<void> _pickFromGallery() async {
     final picker = ImagePicker();
     final picked = await picker.pickMultiImage(imageQuality: 92);
-    if (picked.isEmpty || !context.mounted) return [];
+    if (picked.isEmpty || !mounted) return;
 
-    final pages = <Uint8List>[];
     if (picked.length == 1) {
-      final optimized = await ImageProcessorService.optimizeRawImage(
+      final prepared = await ImageProcessorService.prepareCapture(
         await picked.first.readAsBytes(),
       );
-      if (!context.mounted) return [];
+      if (!mounted) return;
       final cropped = await Navigator.push<Uint8List>(
         context,
         MaterialPageRoute(
-          builder: (_) => PerspectiveCropScreen(imageBytes: optimized),
+          builder: (_) => PerspectiveCropScreen(imageBytes: prepared),
         ),
       );
-      if (cropped != null) pages.add(cropped);
-    } else {
-      for (final x in picked) {
-        final optimized = await ImageProcessorService.optimizeRawImage(
-          await x.readAsBytes(),
-        );
-        pages.add(optimized);
+      if (cropped != null && mounted) {
+        Navigator.pop(context, [cropped]);
       }
+    } else {
+      final list = <Uint8List>[];
+      for (final x in picked) {
+        list.add(await ImageProcessorService.prepareCapture(await x.readAsBytes()));
+      }
+      if (mounted) Navigator.pop(context, list);
     }
-    return pages;
+  }
+
+  IconData _flashIcon() {
+    switch (_flashMode) {
+      case FlashMode.auto:
+        return Icons.flash_auto;
+      case FlashMode.torch:
+        return Icons.flash_on;
+      default:
+        return Icons.flash_off;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: SafeArea(
+        child: Column(
+          children: [
+            // Top bar: Close, Flash, Grid
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  IconButton(
+                    icon: const Icon(Icons.close, color: Colors.white),
+                    onPressed: () => Navigator.pop(context),
+                  ),
+                  Row(
+                    children: [
+                      IconButton(
+                        icon: Icon(_flashIcon(), color: Colors.white),
+                        tooltip: 'Flash',
+                        onPressed: _toggleFlash,
+                      ),
+                      IconButton(
+                        icon: Icon(
+                          _showGrid ? Icons.grid_on : Icons.grid_off,
+                          color: _showGrid ? const Color(0xFF00E5B4) : Colors.white,
+                        ),
+                        tooltip: 'Grid Lines',
+                        onPressed: () => setState(() => _showGrid = !_showGrid),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+
+            // Live Camera Viewfinder
+            Expanded(
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(16),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    if (_initialized && _controller != null)
+                      CameraPreview(_controller!)
+                    else
+                      const Center(
+                        child: CircularProgressIndicator(color: Color(0xFF00E5B4)),
+                      ),
+                    if (_showGrid)
+                      IgnorePointer(
+                        child: CustomPaint(painter: _CameraGridPainter()),
+                      ),
+                    if (_capturing)
+                      Container(
+                        color: Colors.black38,
+                        child: const Center(
+                          child: CircularProgressIndicator(color: Colors.white),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+
+            // Single / Batch mode selector
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  _modeChip('Single', !_batchMode, () {
+                    setState(() => _batchMode = false);
+                  }),
+                  const SizedBox(width: 12),
+                  _modeChip('Batch (Multi-Page)', _batchMode, () {
+                    setState(() => _batchMode = true);
+                  }),
+                ],
+              ),
+            ),
+
+            // Bottom Shutter Controls
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 18),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  // Gallery Shortcut
+                  IconButton(
+                    icon: const Icon(Icons.photo_library_outlined,
+                        color: Colors.white, size: 30),
+                    onPressed: _pickFromGallery,
+                  ),
+
+                  // Big Shutter Button
+                  GestureDetector(
+                    onTap: _capturePhoto,
+                    child: Container(
+                      width: 74,
+                      height: 74,
+                      padding: const EdgeInsets.all(4),
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        border: Border.all(color: Colors.white, width: 4),
+                      ),
+                      child: Container(
+                        decoration: const BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: Color(0xFF00BFA5),
+                        ),
+                      ),
+                    ),
+                  ),
+
+                  // Batch Done Button or Spacer
+                  if (_batchPages.isNotEmpty)
+                    FilledButton(
+                      onPressed: () => Navigator.pop(context, _batchPages),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: const Color(0xFF00BFA5),
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                      ),
+                      child: Text('Done (${_batchPages.length})'),
+                    )
+                  else
+                    const SizedBox(width: 48),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _modeChip(String label, bool active, VoidCallback onTap) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        decoration: BoxDecoration(
+          color: active ? const Color(0xFF00BFA5) : Colors.white12,
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            color: active ? Colors.black : Colors.white70,
+            fontWeight: FontWeight.w600,
+            fontSize: 13,
+          ),
+        ),
+      ),
+    );
   }
 }
 
+class _CameraGridPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.28)
+      ..strokeWidth = 1.0;
+
+    canvas.drawLine(
+        Offset(size.width / 3, 0), Offset(size.width / 3, size.height), paint);
+    canvas.drawLine(Offset(size.width * 2 / 3, 0),
+        Offset(size.width * 2 / 3, size.height), paint);
+    canvas.drawLine(
+        Offset(0, size.height / 3), Offset(size.width, size.height / 3), paint);
+    canvas.drawLine(Offset(0, size.height * 2 / 3),
+        Offset(size.width, size.height * 2 / 3), paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
 // ============================================================================
-// 6. Home Screen (Recent Docs, Search, Direct Share to WhatsApp/Telegram)
+// 6. Home Screen (Clean Document Cards, Re-open Anytime, Direct Share)
 // ============================================================================
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -689,17 +1101,18 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
-  List<File> _savedFiles = [];
+  List<DocProject> _projects = [];
   String _searchQuery = '';
   String _appVersion = '';
+  bool _loading = true;
 
   @override
   void initState() {
     super.initState();
     _loadAppVersion();
-    _loadSavedDocs();
+    _loadProjects();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      GithubUpdaterService.checkForUpdate(context);
+      AppUpdaterService.checkForUpdate(context);
     });
   }
 
@@ -708,52 +1121,85 @@ class _HomeScreenState extends State<HomeScreen> {
     if (mounted) setState(() => _appVersion = 'v${info.version}');
   }
 
-  Future<void> _loadSavedDocs() async {
-    final scansDir = await PdfService.getScansDirectory();
-    final files = scansDir
-        .listSync()
-        .whereType<File>()
-        .where((f) => f.path.endsWith('.pdf') || f.path.endsWith('.jpg'))
-        .toList()
-      ..sort((a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()));
-    if (mounted) setState(() => _savedFiles = files);
-  }
-
-  Future<void> _startScan() async {
-    final pages = await CaptureHelper.scanWithCamera(context);
-    if (pages.isNotEmpty && mounted) {
-      await Navigator.push(
-        context,
-        MaterialPageRoute(builder: (_) => EditorScreen(initialPages: pages)),
-      );
-      _loadSavedDocs();
+  Future<void> _loadProjects() async {
+    imageCache.clear();
+    imageCache.clearLiveImages();
+    final list = await ProjectStorageService.loadAllProjects();
+    if (mounted) {
+      setState(() {
+        _projects = list;
+        _loading = false;
+      });
     }
   }
 
-  Future<void> _importGallery() async {
-    final pages = await CaptureHelper.importFromGallery(context);
-    if (pages.isNotEmpty && mounted) {
+  Future<void> _openCameraScan() async {
+    final pages = await Navigator.push<List<Uint8List>>(
+      context,
+      MaterialPageRoute(builder: (_) => const DedicatedCameraScreen()),
+    );
+    if (pages != null && pages.isNotEmpty && mounted) {
+      final project = await ProjectStorageService.createNewProject(pages);
+      if (!mounted) return;
       await Navigator.push(
         context,
-        MaterialPageRoute(builder: (_) => EditorScreen(initialPages: pages)),
+        MaterialPageRoute(builder: (_) => EditorScreen(project: project)),
       );
-      _loadSavedDocs();
+      _loadProjects();
     }
   }
 
-  Future<void> _renameFile(File file) async {
-    final oldName = file.path.split('/').last;
-    final ext = oldName.contains('.') ? '.${oldName.split('.').last}' : '';
-    final baseName = oldName.replaceAll(ext, '');
-    final controller = TextEditingController(text: baseName);
+  Future<void> _importFromGallery() async {
+    final picker = ImagePicker();
+    final picked = await picker.pickMultiImage(imageQuality: 92);
+    if (picked.isEmpty || !mounted) return;
 
+    final pages = <Uint8List>[];
+    if (picked.length == 1) {
+      final prepared = await ImageProcessorService.prepareCapture(
+        await picked.first.readAsBytes(),
+      );
+      if (!mounted) return;
+      final cropped = await Navigator.push<Uint8List>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => PerspectiveCropScreen(imageBytes: prepared),
+        ),
+      );
+      if (cropped != null) pages.add(cropped);
+    } else {
+      for (final x in picked) {
+        pages.add(
+          await ImageProcessorService.prepareCapture(await x.readAsBytes()),
+        );
+      }
+    }
+
+    if (pages.isNotEmpty && mounted) {
+      final project = await ProjectStorageService.createNewProject(pages);
+      if (!mounted) return;
+      await Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => EditorScreen(project: project)),
+      );
+      _loadProjects();
+    }
+  }
+
+  Future<void> _shareProjectPdf(DocProject project) async {
+    final pdfFile = await ProjectStorageService.exportProjectPdf(project);
+    await Share.shareXFiles([XFile(pdfFile.path)], text: project.title);
+  }
+
+  Future<void> _renameProject(DocProject project) async {
+    final controller = TextEditingController(text: project.title);
     final newName = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Rename File'),
+        title: const Text('Rename Document'),
         content: TextField(
           controller: controller,
-          decoration: const InputDecoration(labelText: 'New filename'),
+          decoration: const InputDecoration(labelText: 'Document Name'),
           autofocus: true,
         ),
         actions: [
@@ -768,26 +1214,22 @@ class _HomeScreenState extends State<HomeScreen> {
         ],
       ),
     );
-
     if (newName != null && newName.isNotEmpty) {
-      await file.rename('${file.parent.path}/$newName$ext');
-      _loadSavedDocs();
+      project.title = newName;
+      await ProjectStorageService.saveMeta(project);
+      _loadProjects();
     }
   }
 
-  Future<void> _deleteFile(File file) async {
-    await file.delete();
-    _loadSavedDocs();
+  Future<void> _deleteProject(DocProject project) async {
+    await ProjectStorageService.deleteProject(project.id);
+    _loadProjects();
   }
 
   @override
   Widget build(BuildContext context) {
-    final filtered = _savedFiles
-        .where((f) => f.path
-            .split('/')
-            .last
-            .toLowerCase()
-            .contains(_searchQuery.toLowerCase()))
+    final filtered = _projects
+        .where((p) => p.title.toLowerCase().contains(_searchQuery.toLowerCase()))
         .toList();
 
     return Scaffold(
@@ -813,10 +1255,7 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             if (_appVersion.isNotEmpty) ...[
               const SizedBox(width: 8),
-              Text(
-                _appVersion,
-                style: Theme.of(context).textTheme.labelSmall,
-              ),
+              Text(_appVersion, style: Theme.of(context).textTheme.labelSmall),
             ],
           ],
         ),
@@ -824,7 +1263,7 @@ class _HomeScreenState extends State<HomeScreen> {
           IconButton(
             icon: const Icon(Icons.system_update_alt),
             tooltip: 'Check for updates',
-            onPressed: () => GithubUpdaterService.checkForUpdate(
+            onPressed: () => AppUpdaterService.checkForUpdate(
               context,
               showNoUpdateMsg: true,
             ),
@@ -850,126 +1289,141 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
           ),
           Expanded(
-            child: filtered.isEmpty
-                ? Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.document_scanner_outlined,
-                          size: 72,
-                          color: Theme.of(context)
-                              .colorScheme
-                              .primary
-                              .withValues(alpha: 0.4),
+            child: _loading
+                ? const Center(child: CircularProgressIndicator())
+                : filtered.isEmpty
+                    ? Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.document_scanner_outlined,
+                              size: 72,
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .primary
+                                  .withValues(alpha: 0.4),
+                            ),
+                            const SizedBox(height: 16),
+                            const Text(
+                              'No documents yet',
+                              style: TextStyle(
+                                fontSize: 18,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              'Tap Scan below to capture your first document',
+                              style: Theme.of(context).textTheme.bodyMedium,
+                            ),
+                          ],
                         ),
-                        const SizedBox(height: 16),
-                        const Text(
-                          'No documents yet',
-                          style: TextStyle(
-                            fontSize: 18,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
-                        Text(
-                          'Tap Scan below to capture your first document',
-                          style: Theme.of(context).textTheme.bodyMedium,
-                        ),
-                      ],
-                    ),
-                  )
-                : ListView.builder(
-                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 110),
-                    itemCount: filtered.length,
-                    itemBuilder: (ctx, i) {
-                      final file = filtered[i];
-                      final name = file.path.split('/').last;
-                      final isPdf = name.endsWith('.pdf');
-                      final sizeKb =
-                          (file.lengthSync() / 1024).toStringAsFixed(1);
-                      final date = file.lastModifiedSync();
-                      final dateStr = '${date.day}/${date.month}/${date.year}';
+                      )
+                    : ListView.builder(
+                        padding: const EdgeInsets.fromLTRB(12, 4, 12, 110),
+                        itemCount: filtered.length,
+                        itemBuilder: (ctx, i) {
+                          final project = filtered[i];
+                          final date = DateTime.fromMillisecondsSinceEpoch(
+                              project.updatedAt);
+                          final dateStr =
+                              '${date.day}/${date.month}/${date.year}';
+                          final pageCount = project.pages.length;
 
-                      return Card(
-                        elevation: 0,
-                        margin: const EdgeInsets.symmetric(vertical: 4),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                          side: BorderSide(
-                            color: Theme.of(context)
-                                .colorScheme
-                                .outlineVariant
-                                .withValues(alpha: 0.5),
-                          ),
-                        ),
-                        child: ListTile(
-                          leading: isPdf
-                              ? Container(
-                                  width: 44,
-                                  height: 44,
-                                  decoration: BoxDecoration(
-                                    color: Colors.red.withValues(alpha: 0.12),
-                                    borderRadius: BorderRadius.circular(10),
-                                  ),
-                                  child: const Icon(
-                                    Icons.picture_as_pdf,
-                                    color: Colors.redAccent,
-                                  ),
-                                )
-                              : ClipRRect(
-                                  borderRadius: BorderRadius.circular(8),
-                                  child: Image.file(
-                                    file,
-                                    width: 44,
-                                    height: 44,
-                                    fit: BoxFit.cover,
-                                  ),
+                          return Card(
+                            elevation: 0,
+                            margin: const EdgeInsets.symmetric(vertical: 5),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(14),
+                              side: BorderSide(
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .outlineVariant
+                                    .withValues(alpha: 0.45),
+                              ),
+                            ),
+                            child: ListTile(
+                              contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12, vertical: 6),
+                              leading: FutureBuilder<File>(
+                                future: ProjectStorageService.getPageFile(
+                                  project.id,
+                                  project.pages.first.procFile,
                                 ),
-                          title: Text(
-                            name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontWeight: FontWeight.w600),
-                          ),
-                          subtitle: Text('$sizeKb KB  •  $dateStr'),
-                          onTap: () => OpenFilex.open(file.path),
-                          trailing: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              IconButton(
-                                icon: const Icon(Icons.share),
-                                tooltip: 'Share to WhatsApp, Telegram, etc.',
-                                onPressed: () => Share.shareXFiles(
-                                  [XFile(file.path)],
-                                  text: 'Scanned with CanScan',
+                                builder: (_, snap) {
+                                  if (snap.hasData && snap.data!.existsSync()) {
+                                    return ClipRRect(
+                                      borderRadius: BorderRadius.circular(8),
+                                      child: Image.file(
+                                        snap.data!,
+                                        width: 48,
+                                        height: 62,
+                                        fit: BoxFit.cover,
+                                      ),
+                                    );
+                                  }
+                                  return const SizedBox(
+                                    width: 48,
+                                    height: 62,
+                                    child: Icon(Icons.description),
+                                  );
+                                },
+                              ),
+                              title: Text(
+                                project.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    fontWeight: FontWeight.w600),
+                              ),
+                              subtitle: Padding(
+                                padding: const EdgeInsets.only(top: 4),
+                                child: Text(
+                                  '$pageCount ${pageCount == 1 ? 'page' : 'pages'}  •  $dateStr',
                                 ),
                               ),
-                              PopupMenuButton<String>(
-                                onSelected: (val) {
-                                  if (val == 'rename') {
-                                    _renameFile(file);
-                                  } else if (val == 'delete') {
-                                    _deleteFile(file);
-                                  }
-                                },
-                                itemBuilder: (_) => const [
-                                  PopupMenuItem(
-                                    value: 'rename',
-                                    child: Text('Rename'),
+                              onTap: () async {
+                                await Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (_) =>
+                                        EditorScreen(project: project),
                                   ),
-                                  PopupMenuItem(
-                                    value: 'delete',
-                                    child: Text('Delete'),
+                                );
+                                _loadProjects();
+                              },
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  IconButton(
+                                    icon: const Icon(Icons.share_outlined),
+                                    tooltip: 'Share PDF',
+                                    onPressed: () => _shareProjectPdf(project),
+                                  ),
+                                  PopupMenuButton<String>(
+                                    onSelected: (val) {
+                                      if (val == 'rename') {
+                                        _renameProject(project);
+                                      } else if (val == 'delete') {
+                                        _deleteProject(project);
+                                      }
+                                    },
+                                    itemBuilder: (_) => const [
+                                      PopupMenuItem(
+                                          value: 'rename',
+                                          child: Text('Rename')),
+                                      PopupMenuItem(
+                                          value: 'delete',
+                                          child: Text('Delete')),
+                                    ],
                                   ),
                                 ],
                               ),
-                            ],
-                          ),
-                        ),
-                      );
-                    },
-                  ),
+                            ),
+                          );
+                        },
+                      ),
           ),
         ],
       ),
@@ -978,14 +1432,14 @@ class _HomeScreenState extends State<HomeScreen> {
         children: [
           FloatingActionButton.small(
             heroTag: 'gallery',
-            onPressed: _importGallery,
+            onPressed: _importFromGallery,
             tooltip: 'Import from Gallery',
             child: const Icon(Icons.photo_library),
           ),
           const SizedBox(height: 12),
           FloatingActionButton.extended(
             heroTag: 'camera',
-            onPressed: _startScan,
+            onPressed: _openCameraScan,
             icon: const Icon(Icons.camera_alt),
             label: const Text('Scan'),
           ),
@@ -996,7 +1450,7 @@ class _HomeScreenState extends State<HomeScreen> {
 }
 
 // ============================================================================
-// 7. Auto 4-Corner Magnetic Perspective Cropper (Exact Aspect Mapping)
+// 7. Auto 4-Corner Magnetic Perspective Cropper
 // ============================================================================
 class PerspectiveCropScreen extends StatefulWidget {
   final Uint8List imageBytes;
@@ -1022,16 +1476,15 @@ class _PerspectiveCropScreenState extends State<PerspectiveCropScreen> {
   @override
   void initState() {
     super.initState();
-    _initImageAndAutoDetect();
+    _initAndDetect();
   }
 
-  Future<void> _initImageAndAutoDetect() async {
+  Future<void> _initAndDetect() async {
     final uiImg = await decodeImageFromList(widget.imageBytes);
     final ratio = uiImg.width / uiImg.height;
     final detected = await ImageProcessorService.detectDocumentCorners(
       widget.imageBytes,
     );
-
     if (mounted) {
       setState(() {
         _aspectRatio = ratio;
@@ -1046,19 +1499,16 @@ class _PerspectiveCropScreenState extends State<PerspectiveCropScreen> {
     }
   }
 
-  /// Magnetic snap to align corners cleanly with neighbors or page borders
   Offset _applyMagneticSnap(int idx, Offset raw) {
     double x = raw.dx.clamp(0.0, 1.0);
     double y = raw.dy.clamp(0.0, 1.0);
-    const snap = 0.025;
+    const snap = 0.028;
 
-    // Snap to image borders
     if (x < snap) x = 0.0;
     if (x > 1.0 - snap) x = 1.0;
     if (y < snap) y = 0.0;
     if (y > 1.0 - snap) y = 1.0;
 
-    // Snap horizontally/vertically to adjacent corners
     final adjX = idx == 0
         ? _corners[3].dx
         : idx == 1
@@ -1076,7 +1526,6 @@ class _PerspectiveCropScreenState extends State<PerspectiveCropScreen> {
 
     if ((x - adjX).abs() < snap) x = adjX;
     if ((y - adjY).abs() < snap) y = adjY;
-
     return Offset(x, y);
   }
 
@@ -1107,7 +1556,7 @@ class _PerspectiveCropScreenState extends State<PerspectiveCropScreen> {
       appBar: AppBar(
         backgroundColor: Colors.black,
         foregroundColor: Colors.white,
-        title: const Text('Adjust Corners'),
+        title: const Text('Crop Document'),
         actions: [
           TextButton(
             onPressed: () {
@@ -1121,26 +1570,31 @@ class _PerspectiveCropScreenState extends State<PerspectiveCropScreen> {
               });
             },
             child: const Text(
-              'Full Page',
-              style: TextStyle(color: Colors.tealAccent),
+              'Full',
+              style: TextStyle(color: Color(0xFF00E5B4)),
             ),
           ),
           FilledButton(
             onPressed: (_cropping || _detecting) ? null : _confirmCrop,
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFF00BFA5),
+              foregroundColor: Colors.black,
+            ),
             child: _cropping
                 ? const SizedBox(
                     width: 16,
                     height: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2),
+                    child: CircularProgressIndicator(
+                        strokeWidth: 2, color: Colors.black),
                   )
-                : const Text('Crop'),
+                : const Text('Next', style: TextStyle(fontWeight: FontWeight.bold)),
           ),
           const SizedBox(width: 8),
         ],
       ),
       body: Center(
         child: _aspectRatio == null
-            ? const CircularProgressIndicator(color: Colors.tealAccent)
+            ? const CircularProgressIndicator(color: Color(0xFF00E5B4))
             : Padding(
                 padding: const EdgeInsets.all(20),
                 child: AspectRatio(
@@ -1157,7 +1611,7 @@ class _PerspectiveCropScreenState extends State<PerspectiveCropScreen> {
                             onPanStart: (details) {
                               final pos = details.localPosition;
                               int? closest;
-                              double minDist = 65.0;
+                              double minDist = 68.0;
                               for (int i = 0; i < 4; i++) {
                                 final cPos = Offset(
                                   _corners[i].dx * w,
@@ -1210,7 +1664,6 @@ class _CropOverlayPainter extends CustomPainter {
         .map((c) => Offset(c.dx * size.width, c.dy * size.height))
         .toList();
 
-    // Semi-transparent mask outside the document quad
     final fullRect = Path()
       ..addRect(Rect.fromLTWH(0, 0, size.width, size.height));
     final quadPath = Path()
@@ -1230,19 +1683,19 @@ class _CropOverlayPainter extends CustomPainter {
       quadPath,
       Paint()
         ..color = const Color(0xFF00E5B4)
-        ..strokeWidth = 2.8
+        ..strokeWidth = 2.6
         ..style = PaintingStyle.stroke,
     );
 
-    final handleFill = Paint()..color = const Color(0xFF00BFA5);
-    final handleStroke = Paint()
+    final fill = Paint()..color = const Color(0xFF00BFA5);
+    final stroke = Paint()
       ..color = Colors.white
       ..strokeWidth = 3.0
       ..style = PaintingStyle.stroke;
 
     for (final pt in pts) {
-      canvas.drawCircle(pt, 12, handleFill);
-      canvas.drawCircle(pt, 12, handleStroke);
+      canvas.drawCircle(pt, 12, fill);
+      canvas.drawCircle(pt, 12, stroke);
     }
   }
 
@@ -1251,178 +1704,186 @@ class _CropOverlayPainter extends CustomPainter {
 }
 
 // ============================================================================
-// 8. Editor Screen (Multi-Page, Instant Cached Filters, Direct Share)
+// 8. Editor Screen (Auto-Saved Project, Add Pages Anytime, Fast Filters, Share)
 // ============================================================================
 class EditorScreen extends StatefulWidget {
-  final List<Uint8List> initialPages;
-  const EditorScreen({super.key, required this.initialPages});
+  final DocProject project;
+  const EditorScreen({super.key, required this.project});
 
   @override
   State<EditorScreen> createState() => _EditorScreenState();
 }
 
 class _EditorScreenState extends State<EditorScreen> {
-  late List<Uint8List> _rawPages;
-  late List<Uint8List> _processedPages;
-  late List<DocFilter> _pageFilters;
-  late List<int> _pageRotations;
-
-  // Fast memory cache so toggling filters is instant
-  final Map<String, Uint8List> _cache = {};
-
+  final List<Uint8List> _procBytes = [];
+  final Map<String, Uint8List> _filterCache = {};
   int _currentIndex = 0;
-  bool _isProcessing = false;
+  bool _loading = true;
+  bool _busy = false;
   CompressionLevel _compression = CompressionLevel.medium;
 
   @override
   void initState() {
     super.initState();
-    _rawPages = List.from(widget.initialPages);
-    _processedPages = List.from(widget.initialPages);
-    _pageFilters = List.filled(widget.initialPages.length, DocFilter.magicColor,
-        growable: true);
-    _pageRotations = List.filled(widget.initialPages.length, 0, growable: true);
-    _applyFilterForPage(0);
+    _loadProjectPages();
   }
 
-  String _cacheKey(int index, DocFilter filter, int rotation) =>
-      '${index}_${filter.name}_$rotation';
-
-  Future<void> _applyFilterForPage(int index) async {
-    final filter = _pageFilters[index];
-    final rot = _pageRotations[index];
-    final key = _cacheKey(index, filter, rot);
-
-    if (_cache.containsKey(key)) {
-      if (mounted) {
-        setState(() => _processedPages[index] = _cache[key]!);
-      }
-      return;
+  Future<void> _loadProjectPages() async {
+    _procBytes.clear();
+    for (final page in widget.project.pages) {
+      final f = await ProjectStorageService.getPageFile(
+        widget.project.id,
+        page.procFile,
+      );
+      _procBytes.add(await f.readAsBytes());
     }
-
-    if (mounted) setState(() => _isProcessing = true);
-    final result = await ImageProcessorService.processFilter(
-      FilterParams(
-        bytes: _rawPages[index],
-        filter: filter,
-        rotationAngle: rot,
-      ),
-    );
-    _cache[key] = result;
-    if (mounted) {
-      setState(() {
-        _processedPages[index] = result;
-        _isProcessing = false;
-      });
-    }
+    if (mounted) setState(() => _loading = false);
   }
 
-  Future<void> _applyCurrentFilterToAll() async {
-    final targetFilter = _pageFilters[_currentIndex];
-    setState(() => _isProcessing = true);
-    for (int i = 0; i < _rawPages.length; i++) {
-      _pageFilters[i] = targetFilter;
-      final key = _cacheKey(i, targetFilter, _pageRotations[i]);
-      if (_cache.containsKey(key)) {
-        _processedPages[i] = _cache[key]!;
-      } else {
-        final res = await ImageProcessorService.processFilter(
-          FilterParams(
-            bytes: _rawPages[i],
-            filter: targetFilter,
-            rotationAngle: _pageRotations[i],
-          ),
-        );
-        _cache[key] = res;
-        _processedPages[i] = res;
-      }
-    }
-    if (mounted) {
-      setState(() => _isProcessing = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Applied ${_filterLabel(targetFilter)} to all pages'),
-          duration: const Duration(seconds: 1),
+  Future<void> _applyFilter(int index, DocFilter filter) async {
+    final page = widget.project.pages[index];
+    page.filter = filter;
+    final key = '${page.rawFile}_${filter.name}_${page.rotation}';
+
+    Uint8List result;
+    if (_filterCache.containsKey(key)) {
+      result = _filterCache[key]!;
+    } else {
+      setState(() => _busy = true);
+      final rawFile = await ProjectStorageService.getPageFile(
+        widget.project.id,
+        page.rawFile,
+      );
+      result = await ImageProcessorService.processFilter(
+        FilterParams(
+          bytes: await rawFile.readAsBytes(),
+          filter: filter,
+          rotationAngle: page.rotation,
         ),
       );
+      _filterCache[key] = result;
     }
-  }
 
-  Future<void> _addMorePages() async {
-    final source = await showModalBottomSheet<String>(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.camera_alt),
-              title: const Text('Scan New Page (Camera)'),
-              onTap: () => Navigator.pop(ctx, 'camera'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.photo_library),
-              title: const Text('Import from Gallery'),
-              onTap: () => Navigator.pop(ctx, 'gallery'),
-            ),
-          ],
-        ),
-      ),
+    final procFile = await ProjectStorageService.getPageFile(
+      widget.project.id,
+      page.procFile,
     );
+    await procFile.writeAsBytes(result);
+    await ProjectStorageService.saveMeta(widget.project);
 
-    if (source == null || !mounted) return;
-    final newPages = source == 'camera'
-        ? await CaptureHelper.scanWithCamera(context)
-        : await CaptureHelper.importFromGallery(context);
-
-    if (newPages.isNotEmpty && mounted) {
-      final startIndex = _rawPages.length;
+    if (mounted) {
       setState(() {
-        _rawPages.addAll(newPages);
-        _processedPages.addAll(newPages);
-        _pageFilters.addAll(
-          List.filled(newPages.length, _pageFilters[_currentIndex]),
-        );
-        _pageRotations.addAll(List.filled(newPages.length, 0));
-        _currentIndex = startIndex;
+        _procBytes[index] = result;
+        _busy = false;
       });
-      for (int i = startIndex; i < _rawPages.length; i++) {
-        await _applyFilterForPage(i);
-      }
     }
   }
 
-  void _deleteCurrentPage() {
-    if (_rawPages.length <= 1) return;
-    setState(() {
-      _rawPages.removeAt(_currentIndex);
-      _processedPages.removeAt(_currentIndex);
-      _pageFilters.removeAt(_currentIndex);
-      _pageRotations.removeAt(_currentIndex);
-      _cache.clear();
-      if (_currentIndex >= _rawPages.length) {
-        _currentIndex = _rawPages.length - 1;
-      }
-    });
+  Future<void> _rotateCurrent() async {
+    final page = widget.project.pages[_currentIndex];
+    page.rotation = (page.rotation + 90) % 360;
+    await _applyFilter(_currentIndex, page.filter);
   }
 
-  Future<void> _openManualCrop() async {
+  Future<void> _recropCurrent() async {
+    final page = widget.project.pages[_currentIndex];
+    final rawFile = await ProjectStorageService.getPageFile(
+      widget.project.id,
+      page.rawFile,
+    );
+    final rawBytes = await rawFile.readAsBytes();
+    if (!mounted) return;
+
     final cropped = await Navigator.push<Uint8List>(
       context,
       MaterialPageRoute(
-        builder: (_) =>
-            PerspectiveCropScreen(imageBytes: _rawPages[_currentIndex]),
+        builder: (_) => PerspectiveCropScreen(imageBytes: rawBytes),
       ),
     );
     if (cropped != null && mounted) {
-      _rawPages[_currentIndex] = cropped;
-      _pageRotations[_currentIndex] = 0;
-      _cache.removeWhere((k, _) => k.startsWith('${_currentIndex}_'));
-      _applyFilterForPage(_currentIndex);
+      await rawFile.writeAsBytes(cropped);
+      page.rotation = 0;
+      _filterCache.removeWhere((k, _) => k.startsWith(page.rawFile));
+      await _applyFilter(_currentIndex, page.filter);
     }
   }
 
-  Future<void> _quickShare() async {
+  Future<void> _addPages() async {
+    final newPages = await Navigator.push<List<Uint8List>>(
+      context,
+      MaterialPageRoute(builder: (_) => const DedicatedCameraScreen()),
+    );
+    if (newPages != null && newPages.isNotEmpty && mounted) {
+      setState(() => _busy = true);
+      final currentFilter = widget.project.pages[_currentIndex].filter;
+      await ProjectStorageService.appendPagesToProject(
+        widget.project,
+        newPages,
+        currentFilter,
+      );
+      await _loadProjectPages();
+      if (mounted) {
+        setState(() {
+          _currentIndex = widget.project.pages.length - 1;
+          _busy = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _deleteCurrentPage() async {
+    if (widget.project.pages.length <= 1) return;
+    final page = widget.project.pages.removeAt(_currentIndex);
+    _procBytes.removeAt(_currentIndex);
+
+    final rawF = await ProjectStorageService.getPageFile(
+        widget.project.id, page.rawFile);
+    final procF = await ProjectStorageService.getPageFile(
+        widget.project.id, page.procFile);
+    if (await rawF.exists()) await rawF.delete();
+    if (await procF.exists()) await procF.delete();
+
+    await ProjectStorageService.saveMeta(widget.project);
+    if (mounted) {
+      setState(() {
+        if (_currentIndex >= _procBytes.length) {
+          _currentIndex = _procBytes.length - 1;
+        }
+      });
+    }
+  }
+
+  Future<void> _renameDocument() async {
+    final controller = TextEditingController(text: widget.project.title);
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Rename Document'),
+        content: TextField(
+          controller: controller,
+          decoration: const InputDecoration(labelText: 'Document Name'),
+          autofocus: true,
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    if (name != null && name.isNotEmpty) {
+      widget.project.title = name;
+      await ProjectStorageService.saveMeta(widget.project);
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<void> _shareSheet() async {
     final choice = await showModalBottomSheet<String>(
       context: context,
       builder: (ctx) => SafeArea(
@@ -1432,19 +1893,28 @@ class _EditorScreenState extends State<EditorScreen> {
             const Padding(
               padding: EdgeInsets.all(14),
               child: Text(
-                'Share to WhatsApp, Telegram, etc.',
+                'Share Document',
                 style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
               ),
             ),
             ListTile(
               leading: const Icon(Icons.picture_as_pdf, color: Colors.redAccent),
-              title: Text('Share as PDF (${_processedPages.length} page${_processedPages.length > 1 ? 's' : ''})'),
+              title: Text(
+                'Share as PDF (${_procBytes.length} ${_procBytes.length == 1 ? 'page' : 'pages'})',
+              ),
+              subtitle: const Text('WhatsApp, Telegram, Email & more'),
               onTap: () => Navigator.pop(ctx, 'pdf'),
             ),
             ListTile(
               leading: const Icon(Icons.image, color: Colors.teal),
-              title: const Text('Share Current Page as Image (JPG)'),
+              title: const Text('Share Current Page as JPG'),
               onTap: () => Navigator.pop(ctx, 'jpg'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.tune),
+              title: const Text('PDF Quality Options'),
+              subtitle: Text('Current: ${_compression.name.toUpperCase()}'),
+              onTap: () => Navigator.pop(ctx, 'quality'),
             ),
           ],
         ),
@@ -1452,95 +1922,63 @@ class _EditorScreenState extends State<EditorScreen> {
     );
 
     if (choice == null || !mounted) return;
-    setState(() => _isProcessing = true);
+    if (choice == 'quality') {
+      await _chooseCompression();
+      return;
+    }
+
+    setState(() => _busy = true);
     try {
-      final stamp = 'CanScan_${DateTime.now().millisecondsSinceEpoch}';
-      final file = choice == 'pdf'
-          ? await PdfService.generatePdf(
-              pageImages: _processedPages,
-              fileName: stamp,
-              compression: _compression,
-            )
-          : await PdfService.saveAsJpeg(
-              imageBytes: _processedPages[_currentIndex],
-              fileName: stamp,
-            );
-      if (mounted) {
-        setState(() => _isProcessing = false);
-        await Share.shareXFiles([XFile(file.path)], text: 'Scanned with CanScan');
+      if (choice == 'pdf') {
+        final pdfFile = await ProjectStorageService.exportProjectPdf(
+          widget.project,
+          compression: _compression,
+        );
+        if (mounted) {
+          setState(() => _busy = false);
+          await Share.shareXFiles([XFile(pdfFile.path)],
+              text: widget.project.title);
+        }
+      } else {
+        final page = widget.project.pages[_currentIndex];
+        final imgFile = await ProjectStorageService.getPageFile(
+          widget.project.id,
+          page.procFile,
+        );
+        if (mounted) {
+          setState(() => _busy = false);
+          await Share.shareXFiles([XFile(imgFile.path)],
+              text: widget.project.title);
+        }
       }
     } finally {
-      if (mounted) setState(() => _isProcessing = false);
+      if (mounted) setState(() => _busy = false);
     }
   }
 
-  Future<void> _saveAndExportPdf() async {
-    final controller = TextEditingController(
-      text: 'CanScan_${DateTime.now().millisecondsSinceEpoch}',
-    );
-    CompressionLevel chosenComp = _compression;
-
-    final confirmed = await showDialog<bool>(
+  Future<void> _chooseCompression() async {
+    final picked = await showDialog<CompressionLevel>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDlgState) => AlertDialog(
-          title: const Text('Save PDF'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              TextField(
-                controller: controller,
-                decoration: const InputDecoration(labelText: 'File Name'),
-              ),
-              const SizedBox(height: 14),
-              const Text('File Quality', style: TextStyle(fontSize: 12)),
-              const SizedBox(height: 6),
-              Wrap(
-                spacing: 8,
-                children: CompressionLevel.values.map((lvl) {
-                  final label = lvl == CompressionLevel.original
-                      ? 'Original'
-                      : lvl == CompressionLevel.medium
-                          ? 'Medium'
-                          : 'Small';
-                  return ChoiceChip(
-                    label: Text(label),
-                    selected: chosenComp == lvl,
-                    onSelected: (_) => setDlgState(() => chosenComp = lvl),
-                  );
-                }).toList(),
-              ),
-            ],
+      builder: (ctx) => SimpleDialog(
+        title: const Text('PDF File Size'),
+        children: [
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(ctx, CompressionLevel.original),
+            child: const Text('Original (Best Quality)'),
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('Save & Share'),
-            ),
-          ],
-        ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(ctx, CompressionLevel.medium),
+            child: const Text('Medium (Balanced)'),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(ctx, CompressionLevel.small),
+            child: const Text('Small (Fastest Sharing)'),
+          ),
+        ],
       ),
     );
-
-    if (confirmed != true || !mounted) return;
-    _compression = chosenComp;
-    setState(() => _isProcessing = true);
-
-    final pdfFile = await PdfService.generatePdf(
-      pageImages: _processedPages,
-      fileName: controller.text,
-      compression: _compression,
-    );
-
-    if (mounted) {
-      setState(() => _isProcessing = false);
-      await Share.shareXFiles([XFile(pdfFile.path)], text: 'Scanned with CanScan');
-      if (mounted) Navigator.pop(context);
+    if (picked != null && mounted) {
+      setState(() => _compression = picked);
     }
   }
 
@@ -1549,65 +1987,76 @@ class _EditorScreenState extends State<EditorScreen> {
       case DocFilter.original:
         return 'Original';
       case DocFilter.magicColor:
-        return 'Magic Color';
+        return 'Magic';
       case DocFilter.blackAndWhite:
         return 'B & W';
       case DocFilter.grayscale:
-        return 'Grayscale';
+        return 'Gray';
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final activeFilter = _pageFilters[_currentIndex];
+    if (_loading) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+
+    final currentPage = widget.project.pages[_currentIndex];
 
     return Scaffold(
       appBar: AppBar(
-        title: Text('Page ${_currentIndex + 1}/${_processedPages.length}'),
+        title: GestureDetector(
+          onTap: _renameDocument,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                widget.project.title,
+                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                overflow: TextOverflow.ellipsis,
+              ),
+              Text(
+                'Page ${_currentIndex + 1} of ${_procBytes.length}',
+                style: Theme.of(context).textTheme.labelSmall,
+              ),
+            ],
+          ),
+        ),
         actions: [
           IconButton(
             icon: const Icon(Icons.crop),
             tooltip: 'Crop',
-            onPressed: _openManualCrop,
+            onPressed: _recropCurrent,
           ),
           IconButton(
             icon: const Icon(Icons.rotate_right),
             tooltip: 'Rotate',
-            onPressed: () {
-              _pageRotations[_currentIndex] =
-                  (_pageRotations[_currentIndex] + 90) % 360;
-              _applyFilterForPage(_currentIndex);
-            },
-          ),
-          IconButton(
-            icon: const Icon(Icons.share),
-            tooltip: 'Share (WhatsApp / Telegram)',
-            onPressed: _quickShare,
+            onPressed: _rotateCurrent,
           ),
           Padding(
             padding: const EdgeInsets.only(right: 8),
             child: FilledButton.icon(
-              onPressed: _saveAndExportPdf,
-              icon: const Icon(Icons.picture_as_pdf, size: 18),
-              label: const Text('PDF'),
+              onPressed: _shareSheet,
+              icon: const Icon(Icons.share, size: 18),
+              label: const Text('Share'),
             ),
           ),
         ],
       ),
       body: Column(
         children: [
-          // Main document preview
+          // Clean Document Preview
           Expanded(
             child: Stack(
               alignment: Alignment.center,
               children: [
                 InteractiveViewer(
                   child: Image.memory(
-                    _processedPages[_currentIndex],
+                    _procBytes[_currentIndex],
                     gaplessPlayback: true,
                   ),
                 ),
-                if (_isProcessing)
+                if (_busy)
                   Container(
                     padding: const EdgeInsets.all(14),
                     decoration: BoxDecoration(
@@ -1620,46 +2069,35 @@ class _EditorScreenState extends State<EditorScreen> {
             ),
           ),
 
-          // Filter selector bar (No brightness/contrast sliders)
+          // Filter Chips (No Sliders)
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
             child: Row(
-              children: [
-                ...DocFilter.values.map((f) {
-                  return Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: ChoiceChip(
-                      label: Text(_filterLabel(f)),
-                      selected: f == activeFilter,
-                      onSelected: (_) {
-                        _pageFilters[_currentIndex] = f;
-                        _applyFilterForPage(_currentIndex);
-                      },
-                    ),
-                  );
-                }),
-                if (_processedPages.length > 1)
-                  ActionChip(
-                    avatar: const Icon(Icons.done_all, size: 16),
-                    label: const Text('Apply All'),
-                    onPressed: _applyCurrentFilterToAll,
+              children: DocFilter.values.map((f) {
+                return Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: ChoiceChip(
+                    label: Text(_filterLabel(f)),
+                    selected: f == currentPage.filter,
+                    onSelected: (_) => _applyFilter(_currentIndex, f),
                   ),
-              ],
+                );
+              }).toList(),
             ),
           ),
 
-          // Multi-page thumbnail bar + Add Page button
+          // Multi-Page Thumbnail Strip + Add More Pages Anytime
           SizedBox(
             height: 82,
             child: ListView.builder(
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
-              itemCount: _processedPages.length + 1,
+              itemCount: _procBytes.length + 1,
               itemBuilder: (ctx, i) {
-                if (i == _processedPages.length) {
+                if (i == _procBytes.length) {
                   return GestureDetector(
-                    onTap: _addMorePages,
+                    onTap: _addPages,
                     child: Container(
                       width: 60,
                       margin: const EdgeInsets.only(left: 4),
@@ -1713,7 +2151,7 @@ class _EditorScreenState extends State<EditorScreen> {
                         child: ClipRRect(
                           borderRadius: BorderRadius.circular(6),
                           child: Image.memory(
-                            _processedPages[i],
+                            _procBytes[i],
                             fit: BoxFit.cover,
                             gaplessPlayback: true,
                           ),
@@ -1724,9 +2162,7 @@ class _EditorScreenState extends State<EditorScreen> {
                         left: 4,
                         child: Container(
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 4,
-                            vertical: 1,
-                          ),
+                              horizontal: 4, vertical: 1),
                           decoration: BoxDecoration(
                             color: Colors.black87,
                             borderRadius: BorderRadius.circular(4),
@@ -1734,13 +2170,11 @@ class _EditorScreenState extends State<EditorScreen> {
                           child: Text(
                             '${i + 1}',
                             style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 10,
-                            ),
+                                color: Colors.white, fontSize: 10),
                           ),
                         ),
                       ),
-                      if (isSelected && _processedPages.length > 1)
+                      if (isSelected && _procBytes.length > 1)
                         Positioned(
                           top: 0,
                           right: 6,
@@ -1752,11 +2186,8 @@ class _EditorScreenState extends State<EditorScreen> {
                                 color: Colors.redAccent,
                                 shape: BoxShape.circle,
                               ),
-                              child: const Icon(
-                                Icons.close,
-                                size: 12,
-                                color: Colors.white,
-                              ),
+                              child: const Icon(Icons.close,
+                                  size: 12, color: Colors.white),
                             ),
                           ),
                         ),
