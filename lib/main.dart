@@ -274,7 +274,8 @@ class ProjectStorageService {
         pw.Page(
           pageFormat: PdfPageFormat.a4,
           margin: const pw.EdgeInsets.all(6),
-          build: (_) => pw.Center(child: pw.Image(image, fit: pw.BoxFit.contain)),
+          build: (_) =>
+              pw.Center(child: pw.Image(image, fit: pw.BoxFit.contain)),
         ),
       );
     }
@@ -491,13 +492,16 @@ class ImageProcessorService {
         break;
 
       case DocFilter.magicColor:
-        // Fast histogram-based auto-levels LUT + crisp paper whitening
         final hist = Int32List(256);
         int samples = 0;
         for (int y = 0; y < image.height; y += 4) {
           for (int x = 0; x < image.width; x += 4) {
             final px = image.getPixel(x, y);
-            final lum = ((px.r * 77 + px.g * 150 + px.b * 29) >> 8).clamp(0, 255);
+            final lum = ((px.r.toInt() * 77 +
+                        px.g.toInt() * 150 +
+                        px.b.toInt() * 29) >>
+                    8)
+                .clamp(0, 255);
             hist[lum]++;
             samples++;
           }
@@ -520,7 +524,6 @@ class ImageProcessorService {
           whitePt = 220;
         }
 
-        // Precompute 256-entry lookup table for ultra-fast pixel mapping
         final lut = Uint8List(256);
         final scale = 255.0 / (whitePt - blackPt);
         for (int i = 0; i < 256; i++) {
@@ -528,13 +531,13 @@ class ImageProcessorService {
         }
 
         for (final px in image) {
-          int r = lut[px.r.toInt().clamp(0, 255)];
-          int g = lut[px.g.toInt().clamp(0, 255)];
-          int b = lut[px.b.toInt().clamp(0, 255)];
+          final int r = lut[px.r.toInt().clamp(0, 255)];
+          final int g = lut[px.g.toInt().clamp(0, 255)];
+          final int b = lut[px.b.toInt().clamp(0, 255)];
 
-          final lum = (r * 77 + g * 150 + b * 29) >> 8;
-          final maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
-          final minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
+          final int lum = (r * 77 + g * 150 + b * 29) >> 8;
+          final int maxC = r > g ? (r > b ? r : b) : (g > b ? g : b);
+          final int minC = r < g ? (r < b ? r : b) : (g < b ? g : b);
 
           if (lum > 198 && (maxC - minC) < 46) {
             px.r = 255;
@@ -554,8 +557,12 @@ class ImageProcessorService {
           lut[i] = ((i - 22) * 1.25).clamp(0.0, 255.0).round();
         }
         for (final px in image) {
-          final lum = ((px.r * 77 + px.g * 150 + px.b * 29) >> 8).clamp(0, 255);
-          final v = lut[lum];
+          final int lum = ((px.r.toInt() * 77 +
+                      px.g.toInt() * 150 +
+                      px.b.toInt() * 29) >>
+                  8)
+              .clamp(0, 255);
+          final int v = lut[lum];
           px.r = v;
           px.g = v;
           px.b = v;
@@ -564,8 +571,9 @@ class ImageProcessorService {
 
       case DocFilter.blackAndWhite:
         for (final px in image) {
-          final lum = (px.r * 77 + px.g * 150 + px.b * 29) >> 8;
-          final v = lum > 142 ? 255 : 0;
+          final int lum =
+              (px.r.toInt() * 77 + px.g.toInt() * 150 + px.b.toInt() * 29) >> 8;
+          final int v = lum > 142 ? 255 : 0;
           px.r = v;
           px.g = v;
           px.b = v;
@@ -626,7 +634,8 @@ class AppUpdaterService {
       if (showNoUpdateMsg && context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Please connect to the internet to check for updates.'),
+            content:
+                Text('Please connect to the internet to check for updates.'),
           ),
         );
       }
@@ -686,7 +695,9 @@ class _CleanUpdateDialogState extends State<_CleanUpdateDialog> {
       if (mounted) {
         setState(() => _downloading = false);
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Update download failed. Please try again.')),
+          const SnackBar(
+            content: Text('Update download failed. Please try again.'),
+          ),
         );
       }
     }
@@ -743,7 +754,7 @@ class _CleanUpdateDialogState extends State<_CleanUpdateDialog> {
 }
 
 // ============================================================================
-// 5. Dedicated Built-in CanScan Camera (Instant Direct-to-Crop + Batch Mode)
+// 5. Dedicated Built-in CanScan Camera (Direct-to-Crop + Batch Mode)
 // ============================================================================
 class DedicatedCameraScreen extends StatefulWidget {
   const DedicatedCameraScreen({super.key});
@@ -752,8 +763,7 @@ class DedicatedCameraScreen extends StatefulWidget {
   State<DedicatedCameraScreen> createState() => _DedicatedCameraScreenState();
 }
 
-class _DedicatedCameraScreenState extends State<DedicatedCameraScreen>
-    with WidgetsBindingObserver {
+class _DedicatedCameraScreenState extends State<DedicatedCameraScreen> {
   CameraController? _controller;
   bool _initialized = false;
   bool _capturing = false;
@@ -766,7 +776,6 @@ class _DedicatedCameraScreenState extends State<DedicatedCameraScreen>
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
     _initCamera();
   }
 
@@ -789,7 +798,9 @@ class _DedicatedCameraScreenState extends State<DedicatedCameraScreen>
         imageFormatGroup: ImageFormatGroup.jpeg,
       );
       await ctrl.initialize();
-      await ctrl.setFlashMode(_flashMode);
+      try {
+        await ctrl.setFlashMode(_flashMode);
+      } catch (_) {}
 
       if (mounted) {
         setState(() {
@@ -802,7 +813,8 @@ class _DedicatedCameraScreenState extends State<DedicatedCameraScreen>
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Camera permission is required to scan.')),
+          const SnackBar(
+              content: Text('Camera permission is required to scan.')),
         );
         Navigator.pop(context);
       }
@@ -811,7 +823,6 @@ class _DedicatedCameraScreenState extends State<DedicatedCameraScreen>
 
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
     _controller?.dispose();
     super.dispose();
   }
@@ -823,8 +834,10 @@ class _DedicatedCameraScreenState extends State<DedicatedCameraScreen>
         : _flashMode == FlashMode.auto
             ? FlashMode.torch
             : FlashMode.off;
-    await _controller!.setFlashMode(next);
-    setState(() => _flashMode = next);
+    try {
+      await _controller!.setFlashMode(next);
+      setState(() => _flashMode = next);
+    } catch (_) {}
   }
 
   Future<void> _capturePhoto() async {
@@ -841,8 +854,8 @@ class _DedicatedCameraScreenState extends State<DedicatedCameraScreen>
       if (!mounted) return;
 
       if (_batchMode) {
-        // Batch mode: instant auto-crop silently or keep raw and continue snapping
-        final corners = await ImageProcessorService.detectDocumentCorners(prepared);
+        final corners =
+            await ImageProcessorService.detectDocumentCorners(prepared);
         final autoCropped = await ImageProcessorService.applyPerspectiveCrop(
           CropParams(bytes: prepared, corners: corners),
         );
@@ -853,7 +866,6 @@ class _DedicatedCameraScreenState extends State<DedicatedCameraScreen>
           });
         }
       } else {
-        // Single mode: go DIRECTLY to 4-corner magnetic crop (no OK click!)
         setState(() => _capturing = false);
         final cropped = await Navigator.push<Uint8List>(
           context,
@@ -892,7 +904,9 @@ class _DedicatedCameraScreenState extends State<DedicatedCameraScreen>
     } else {
       final list = <Uint8List>[];
       for (final x in picked) {
-        list.add(await ImageProcessorService.prepareCapture(await x.readAsBytes()));
+        list.add(
+          await ImageProcessorService.prepareCapture(await x.readAsBytes()),
+        );
       }
       if (mounted) Navigator.pop(context, list);
     }
@@ -916,7 +930,6 @@ class _DedicatedCameraScreenState extends State<DedicatedCameraScreen>
       body: SafeArea(
         child: Column(
           children: [
-            // Top bar: Close, Flash, Grid
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
               child: Row(
@@ -936,7 +949,9 @@ class _DedicatedCameraScreenState extends State<DedicatedCameraScreen>
                       IconButton(
                         icon: Icon(
                           _showGrid ? Icons.grid_on : Icons.grid_off,
-                          color: _showGrid ? const Color(0xFF00E5B4) : Colors.white,
+                          color: _showGrid
+                              ? const Color(0xFF00E5B4)
+                              : Colors.white,
                         ),
                         tooltip: 'Grid Lines',
                         onPressed: () => setState(() => _showGrid = !_showGrid),
@@ -946,8 +961,6 @@ class _DedicatedCameraScreenState extends State<DedicatedCameraScreen>
                 ],
               ),
             ),
-
-            // Live Camera Viewfinder
             Expanded(
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(16),
@@ -958,7 +971,8 @@ class _DedicatedCameraScreenState extends State<DedicatedCameraScreen>
                       CameraPreview(_controller!)
                     else
                       const Center(
-                        child: CircularProgressIndicator(color: Color(0xFF00E5B4)),
+                        child: CircularProgressIndicator(
+                            color: Color(0xFF00E5B4)),
                       ),
                     if (_showGrid)
                       IgnorePointer(
@@ -975,8 +989,6 @@ class _DedicatedCameraScreenState extends State<DedicatedCameraScreen>
                 ),
               ),
             ),
-
-            // Single / Batch mode selector
             Padding(
               padding: const EdgeInsets.only(top: 12),
               child: Row(
@@ -992,21 +1004,16 @@ class _DedicatedCameraScreenState extends State<DedicatedCameraScreen>
                 ],
               ),
             ),
-
-            // Bottom Shutter Controls
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 18),
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  // Gallery Shortcut
                   IconButton(
                     icon: const Icon(Icons.photo_library_outlined,
                         color: Colors.white, size: 30),
                     onPressed: _pickFromGallery,
                   ),
-
-                  // Big Shutter Button
                   GestureDetector(
                     onTap: _capturePhoto,
                     child: Container(
@@ -1025,16 +1032,18 @@ class _DedicatedCameraScreenState extends State<DedicatedCameraScreen>
                       ),
                     ),
                   ),
-
-                  // Batch Done Button or Spacer
                   if (_batchPages.isNotEmpty)
                     FilledButton(
                       onPressed: () => Navigator.pop(context, _batchPages),
                       style: FilledButton.styleFrom(
                         backgroundColor: const Color(0xFF00BFA5),
+                        foregroundColor: Colors.black,
                         padding: const EdgeInsets.symmetric(horizontal: 14),
                       ),
-                      child: Text('Done (${_batchPages.length})'),
+                      child: Text(
+                        'Done (${_batchPages.length})',
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
                     )
                   else
                     const SizedBox(width: 48),
@@ -1587,7 +1596,8 @@ class _PerspectiveCropScreenState extends State<PerspectiveCropScreen> {
                     child: CircularProgressIndicator(
                         strokeWidth: 2, color: Colors.black),
                   )
-                : const Text('Next', style: TextStyle(fontWeight: FontWeight.bold)),
+                : const Text('Next',
+                    style: TextStyle(fontWeight: FontWeight.bold)),
           ),
           const SizedBox(width: 8),
         ],
@@ -2012,7 +2022,8 @@ class _EditorScreenState extends State<EditorScreen> {
             children: [
               Text(
                 widget.project.title,
-                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                style:
+                    const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
                 overflow: TextOverflow.ellipsis,
               ),
               Text(
@@ -2045,7 +2056,6 @@ class _EditorScreenState extends State<EditorScreen> {
       ),
       body: Column(
         children: [
-          // Clean Document Preview
           Expanded(
             child: Stack(
               alignment: Alignment.center,
@@ -2068,8 +2078,6 @@ class _EditorScreenState extends State<EditorScreen> {
               ],
             ),
           ),
-
-          // Filter Chips (No Sliders)
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -2086,8 +2094,6 @@ class _EditorScreenState extends State<EditorScreen> {
               }).toList(),
             ),
           ),
-
-          // Multi-Page Thumbnail Strip + Add More Pages Anytime
           SizedBox(
             height: 82,
             child: ListView.builder(
